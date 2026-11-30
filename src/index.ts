@@ -73,7 +73,7 @@ export interface Run {
   image: string; size: Size; agent: boolean; provider?: string;
   prompt?: string; input?: string; webhook?: string; external_reference?: string;
   state: "queued" | "running" | "succeeded" | "failed";
-  created_at: string; created_by: string; started_at?: string; ready_at?: string; ended_at?: string;
+  created_at: string; created_by: string; started_at?: string; ready_at?: string; finishing_at?: string; ended_at?: string;
   failure?: Failure; detail?: string; message?: string;
   /** What the run returned: its output folder as one .tar.gz (url works for 15 minutes), and the image it saved. */
   output?: { sha256?: string; bytes?: number; file_count?: number; url?: string; files?: { path: string; bytes: number; dir?: boolean }[]; image?: string };
@@ -491,7 +491,7 @@ function untarOf(data: Uint8Array): Record<string, Uint8Array> {
 
 /** The body of a webhook: a run's event with the run, or command.finished with the command. sequence is the run's. */
 export type WebhookEvent =
-  | { id: string; type: "run.running" | "run.maintenance" | "run.succeeded" | "run.failed"; created: string; sequence: number; data: Run }
+  | { id: string; type: "run.running" | "run.finishing" | "run.maintenance" | "run.succeeded" | "run.failed"; created: string; sequence: number; data: Run }
   | { id: string; type: "command.finished"; created: string; sequence: number; data: Command };
 
 /**
