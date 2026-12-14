@@ -310,12 +310,12 @@ export class Jinn {
    * send `encodeTerminalFrame(TERMINAL_INPUT, bytes)` and `encodeResizeFrame(rows, cols)`,
    * and decode each message with `decodeTerminalFrame`.
    */
-  openTerminal(run: string): Promise<TerminalTicket> {
-    return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/terminal`);
+  openTerminal(run: string, req?: TerminalRequest): Promise<TerminalTicket> {
+    return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/terminal`, req);
   }
   /** Request a single-use WebSocket terminal ticket for a running machine. */
-  openMachineTerminal(machine: string): Promise<TerminalTicket> {
-    return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/terminal`);
+  openMachineTerminal(machine: string, req?: TerminalRequest): Promise<TerminalTicket> {
+    return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/terminal`, req);
   }
 
   /** Authorised SSH public keys for this account. */
@@ -518,6 +518,9 @@ export async function verifyWebhook(publicKey: string, headers: Headers | Record
 
 /** Terminal frame kinds. */
 export const TERMINAL_INPUT = 1, TERMINAL_OUTPUT = 2, TERMINAL_RESIZE = 3, TERMINAL_EXIT = 4;
+
+/** Optional parameters when requesting a WebSocket terminal ticket. */
+export interface TerminalRequest { user?: string }
 
 /** A single-use short-lived ticket for opening a WebSocket terminal session. */
 export interface TerminalTicket { ticket: string; relay_url: string }

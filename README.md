@@ -63,7 +63,7 @@ const { data } = await jinn.get(run.id, "/workspace/app/coverage"); // a folder 
 await jinn.finish(run.id, { state: "succeeded" });
 ```
 
-`openTerminal(run)` and `openMachineTerminal(machine)` request a single-use 30-second WebSocket terminal ticket: connect a WebSocket to `terminalURL(ticket, rows, cols)` and use `encodeTerminalFrame`, `encodeResizeFrame`, and `decodeTerminalFrame` (docs: Commands, Open a terminal).
+`openTerminal(run, req?)` and `openMachineTerminal(machine, req?)` request a single-use 60-second WebSocket terminal ticket (default user `jinn`; pass `{ user }` to override): connect a WebSocket to `terminalURL(ticket, rows, cols)` and use `encodeTerminalFrame`, `encodeResizeFrame`, and `decodeTerminalFrame` (docs: Commands, Open a terminal).
 
 ## Persistent SSH machines
 
@@ -102,7 +102,7 @@ export async function POST(request: Request) {
 | `commandOutput(run, id, after?, wait?)` | What a bash command has written so far. |
 | `cancelCommand(run, id)` | Cancel a command. |
 | `exec`, `put`, `get`, `finish` | Send a command of that kind and wait for its result. |
-| `openTerminal(run)` / `openMachineTerminal(machine)` | Request a single-use 30-second WebSocket terminal ticket (`terminalURL`, `encodeTerminalFrame`, `encodeResizeFrame`, `decodeTerminalFrame`). |
+| `openTerminal(run, req?)` / `openMachineTerminal(machine, req?)` | Request a single-use 60-second WebSocket terminal ticket (`terminalURL`, `encodeTerminalFrame`, `encodeResizeFrame`, `decodeTerminalFrame`). |
 | `machines()`, `createMachine(req?)`, `machine(id)`, `updateMachine(id, req)`, `deleteMachine(id)` | Manage persistent SSH machines (`setup`, `environment`, `webhook`, `external_reference`, `timeout_minutes`). |
 | `startMachine(id, req?)`, `stopMachine(id)`, `snapshotMachine(id)` | Start (with optional per-wake `environment`, `webhook`, `external_reference`), stop and snapshot machines. |
 | `heartbeatMachine(id, req?)` | Acquire, extend or release an activity lease (`lease_id`, `ttl_seconds`, `release`) on a running machine. |
