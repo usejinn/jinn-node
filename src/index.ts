@@ -317,6 +317,14 @@ export class Jinn {
   openMachineTerminal(machine: string, req?: TerminalRequest): Promise<TerminalTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/terminal`, req);
   }
+  /** Request a single-use files ticket for an active run. */
+  openFiles(run: string, req?: FilesRequest): Promise<FilesTicket> {
+    return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/files`, req);
+  }
+  /** Request a single-use files ticket for a running machine. */
+  openMachineFiles(machine: string, req?: FilesRequest): Promise<FilesTicket> {
+    return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/files`, req);
+  }
 
   /** Authorised SSH public keys for this account. */
   async sshKeys(): Promise<SSHKey[]> {
@@ -524,6 +532,12 @@ export interface TerminalRequest { user?: string }
 
 /** A single-use short-lived ticket for opening a WebSocket terminal session. */
 export interface TerminalTicket { ticket: string; relay_url: string }
+
+/** Optional parameters when requesting a direct files session ticket. */
+export interface FilesRequest { user?: string }
+
+/** A single-use short-lived ticket for opening a direct files session through ssh.usejinn.com. */
+export interface FilesTicket { ticket: string; relay_url: string }
 
 /** Build the WebSocket URL for a terminal ticket with initial rows and columns. */
 export function terminalURL(t: TerminalTicket, rows: number, cols: number): string {
