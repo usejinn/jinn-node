@@ -57,6 +57,8 @@ export interface Definition {
   /** Save the run's disk as an image when it succeeds, and when Jinn stops it. */
   output_image?: boolean;
   agent?: Agent;
+  /** What the caller calls this published version. */
+  external_reference?: string;
 }
 /** A published version: every default filled in. */
 export interface Version extends Definition {
@@ -99,6 +101,7 @@ export interface RunRequest {
   idempotency_key?: string;
 }
 export interface Model { provider: "openai" | "anthropic" | "xai"; model: string; reasoning_effort?: string; compact_at_tokens: number; max_output_tokens?: number }
+export interface CatalogModel { id: string; name: string; efforts?: string[]; default_effort?: string }
 export interface ProviderVersion { id: string; version: number; name: string; model: Model; created_at: string; created_by: string }
 export interface Provider { id: string; name: string; latest: number; versions: ProviderVersion[] }
 export interface LogEvent { at: string; kind: string; [field: string]: unknown }
@@ -325,6 +328,14 @@ export class Jinn {
   openMachineFiles(machine: string, req?: FilesRequest): Promise<FilesTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/files`, req);
   }
+  /** Open a persistent direct SFTP-backed files session for an active run. */
+  runFiles(run: string, req?: FilesRequest): Promise<FilesClient> {
+    return FilesClient.connect(() => this.openFiles(run, req));
+  }
+  /** Open a persistent direct SFTP-backed files session for a running machine. */
+  machineFiles(machine: string, req?: FilesRequest): Promise<FilesClient> {
+    return FilesClient.connect(() => this.openMachineFiles(machine, req));
+  }
 
   /** Authorised SSH public keys for this account. */
   async sshKeys(): Promise<SSHKey[]> {
@@ -364,6 +375,15 @@ export class Jinn {
   }
   heartbeatMachine(id: string, req?: MachineHeartbeatRequest): Promise<Machine> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(id)}/heartbeat`, req);
+  }
+  /** Poll a machine every two seconds until its state matches one of `states`, or until it settles (not starting or stopping) when `states` is omitted. */
+  async waitMachine(id: string, states?: Machine["state"][], signal?: AbortSignal): Promise<Machine> {
+    for (;;) {
+      const m = await this.machine(id);
+      if (!states?.length ? (m.state !== "starting" && m.state !== "stopping") : states.includes(m.state)) return m;
+      signal?.throwIfAborted();
+      await new Promise((ok) => setTimeout(ok, 2000));
+    }
   }
   /** Runs newest first, a page at a time. A run key must name a function. */
   runs(q: { function?: string; state?: "active" | "succeeded" | "failed"; before?: string } = {}): Promise<{ runs: Run[]; next?: string }> {
@@ -431,6 +451,14 @@ export class Jinn {
   /** Delete a provider, its versions and their keys. While the latest version of a function names it, the API refuses with provider_in_use; while a run that uses it is queued or running, with runs_active. */
   async deleteProvider(id: string): Promise<void> {
     await this.call("DELETE", `/v1/providers/${encodeURIComponent(id)}`);
+  }
+  /** List the models a vendor API key can use; the key is not stored. */
+  async catalog(provider: Model["provider"], key: string): Promise<CatalogModel[]> {
+    return (await this.call<{ models: CatalogModel[] }>("POST", "/v1/catalog", { provider, key })).models;
+  }
+  /** Return the account's Ed25519 webhook verification keys (whpk_…). */
+  async webhookPublicKeys(): Promise<string[]> {
+    return (await this.call<{ keys: string[] }>("GET", "/v1/webhooks/public-key")).keys;
   }
 }
 
@@ -538,6 +566,152 @@ export interface FilesRequest { user?: string }
 
 /** A single-use short-lived ticket for opening a direct files session through ssh.usejinn.com. */
 export interface FilesTicket { ticket: string; relay_url: string }
+
+/** One entry returned by the direct files relay (GET /files/list). */
+export interface RemoteFileEntry { name: string; type: "file" | "directory" | "symlink"; size?: number; target?: string }
+
+/** One page of a directory listing from the direct files relay. */
+export interface RemoteFileList { entries: RemoteFileEntry[]; next_cursor?: string }
+
+/**
+ * Direct SFTP-backed files session against ssh.usejinn.com/files.
+ * Deduplicates concurrent reconnects and retries once on HTTP 401 (idle expiry).
+ * Call `close()` when done to release the VM's activity lease immediately.
+ */
+export class FilesClient {
+  private relayURL = "";
+  private token = "";
+  private opening: Promise<{ relayURL: string; token: string }> | null = null;
+
+  private constructor(private readonly openTicket: () => Promise<FilesTicket>) {}
+
+  /** Open a new files session immediately from a ticket-minting function. */
+  static async connect(openTicket: () => Promise<FilesTicket>): Promise<FilesClient> {
+    const fc = new FilesClient(openTicket);
+    await fc.ensureSession("");
+    return fc;
+  }
+
+  private async ensureSession(staleToken: string): Promise<{ relayURL: string; token: string }> {
+    if (this.token && this.token !== staleToken) return { relayURL: this.relayURL, token: this.token };
+    if (this.opening) return this.opening;
+    this.opening = (async () => {
+      const t = await this.openTicket();
+      const base = t.relay_url.replace(/\/+$/, "");
+      const res = await fetch(`${base}/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket: t.ticket }),
+      });
+      if (!res.ok) throw await parseFilesError(res);
+      const data = (await res.json()) as { token?: string };
+      if (!data.token) throw new Error("jinn: files relay returned no session token");
+      this.relayURL = base;
+      this.token = data.token;
+      return { relayURL: base, token: data.token };
+    })();
+    try {
+      return await this.opening;
+    } finally {
+      this.opening = null;
+    }
+  }
+
+  private async request(pathAndQuery: string, init: RequestInit = {}): Promise<Response> {
+    let stale = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { relayURL, token } = await this.ensureSession(stale);
+      const headers = new Headers(init.headers);
+      headers.set("Authorization", `Bearer ${token}`);
+      const res = await fetch(relayURL + pathAndQuery, { ...init, headers });
+      if (res.status === 401 && attempt === 0) {
+        stale = token;
+        continue;
+      }
+      return res;
+    }
+    throw new JinnError(401, "files session expired", "session_expired");
+  }
+
+  /** List one page of entries in `path`. */
+  async list(path: string, opts: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<RemoteFileList> {
+    const p = new URLSearchParams({ path });
+    if (opts.cursor) p.set("cursor", opts.cursor);
+    if (opts.limit && opts.limit > 0) p.set("limit", String(opts.limit));
+    const res = await this.request(`/list?${p}`, { signal: opts.signal });
+    if (!res.ok) throw await parseFilesError(res);
+    return (await res.json()) as RemoteFileList;
+  }
+
+  /** List every entry in `path` across all pages. */
+  async listAll(path: string, signal?: AbortSignal): Promise<RemoteFileEntry[]> {
+    const all: RemoteFileEntry[] = [];
+    let cursor = "";
+    while (true) {
+      const page = await this.list(path, { cursor, signal });
+      all.push(...page.entries);
+      if (!page.next_cursor) return all;
+      cursor = page.next_cursor;
+    }
+  }
+
+  /** Stream `path` directly as a Fetch Response (supports optional byte range). */
+  async readStream(path: string, opts: { offset?: number; length?: number; signal?: AbortSignal } = {}): Promise<Response> {
+    const p = new URLSearchParams({ path });
+    const headers: Record<string, string> = {};
+    const offset = opts.offset ?? 0;
+    const length = opts.length ?? 0;
+    if (length > 0) headers["Range"] = `bytes=${offset}-${offset + length - 1}`;
+    else if (offset > 0) headers["Range"] = `bytes=${offset}-`;
+    const res = await this.request(`/raw?${p}`, { headers, signal: opts.signal });
+    if (res.status === 416 && headers["Range"]) return new Response(new Uint8Array(), { status: 200 });
+    if (!res.ok) throw await parseFilesError(res);
+    return res;
+  }
+
+  /** Read `path` (or a byte range of it) into a Uint8Array. */
+  async read(path: string, opts: { offset?: number; length?: number; signal?: AbortSignal } = {}): Promise<Uint8Array> {
+    const res = await this.readStream(path, opts);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  /** Write bytes or UTF-8 text to `path`. Set `overwrite: true` to replace an existing file atomically. */
+  async write(path: string, data: Uint8Array | string, opts: { overwrite?: boolean; signal?: AbortSignal } = {}): Promise<void> {
+    const p = new URLSearchParams({ path });
+    if (opts.overwrite) p.set("overwrite", "1");
+    const body = typeof data === "string" ? enc.encode(data) : data;
+    const res = await this.request(`/raw?${p}`, { method: "PUT", body: body as BodyInit, signal: opts.signal });
+    if (!res.ok) throw await parseFilesError(res);
+  }
+
+  /** Download a zip archive of the named files in `dir`. */
+  async archive(dir: string, files: string[], signal?: AbortSignal): Promise<Uint8Array> {
+    const p = new URLSearchParams({ dir });
+    for (const f of files) p.append("file", f);
+    const res = await this.request(`/archive?${p}`, { signal });
+    if (!res.ok) throw await parseFilesError(res);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  /** Close the relay session and release the VM's activity lease. */
+  async close(): Promise<void> {
+    const base = this.relayURL, token = this.token;
+    this.relayURL = "";
+    this.token = "";
+    if (!base || !token) return;
+    await fetch(`${base}/sessions`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+  }
+}
+
+async function parseFilesError(res: Response): Promise<JinnError> {
+  const text = await res.text();
+  try {
+    const j = JSON.parse(text) as { error?: { code?: string; message?: string } | string; code?: string };
+    if (j.error && typeof j.error === "object") return new JinnError(res.status, j.error.message || text, j.error.code || "");
+    if (typeof j.error === "string") return new JinnError(res.status, j.error, j.code || "");
+  } catch { /* non-JSON body */ }
+  return new JinnError(res.status, text || res.statusText);
+}
 
 /** Build the WebSocket URL for a terminal ticket with initial rows and columns. */
 export function terminalURL(t: TerminalTicket, rows: number, cols: number): string {

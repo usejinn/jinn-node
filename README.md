@@ -103,8 +103,9 @@ export async function POST(request: Request) {
 | `cancelCommand(run, id)` | Cancel a command. |
 | `exec`, `put`, `get`, `finish` | Send a command of that kind and wait for its result. |
 | `openTerminal(run, req?)` / `openMachineTerminal(machine, req?)` | Request a single-use 60-second WebSocket terminal ticket (`terminalURL`, `encodeTerminalFrame`, `encodeResizeFrame`, `decodeTerminalFrame`). |
+| `runFiles(run, req?)` / `machineFiles(machine, req?)` / `openFiles*` / `openMachineFiles*` | Open a direct SFTP-backed `FilesClient` (`list`, `listAll`, `read`, `readStream`, `write`, `archive`, `close`) or mint a single-use files ticket for `ssh.usejinn.com/files`. |
 | `machines()`, `createMachine(req?)`, `machine(id)`, `updateMachine(id, req)`, `deleteMachine(id)` | Manage persistent SSH machines (`setup`, `environment`, `webhook`, `external_reference`, `timeout_minutes`). |
-| `startMachine(id, req?)`, `stopMachine(id)`, `snapshotMachine(id)` | Start (with optional per-wake `environment`, `webhook`, `external_reference`), stop and snapshot machines. |
+| `startMachine(id, req?)`, `stopMachine(id)`, `waitMachine(id, states?)`, `snapshotMachine(id)` | Start (with optional per-wake `environment`, `webhook`, `external_reference`), stop, wait for a target state, and snapshot machines. |
 | `heartbeatMachine(id, req?)` | Acquire, extend or release an activity lease (`lease_id`, `ttl_seconds`, `release`) on a running machine. |
 | `sshKeys()`, `addSSHKey(req)`, `deleteSSHKey(id)` | Manage authorised account SSH public keys. |
 | `images()`, `image(id)`, `deleteImage(id)` | The account's images and Jinn's bases. |
@@ -115,8 +116,8 @@ export async function POST(request: Request) {
 | `upload(bytes)` / `pack(files)` | Upload a file, or an input folder as one `.tar.gz`. Returns a `file_…` id. |
 | `output(run)` / `unpack(bytes)` | Download a succeeded run's output `.tar.gz` and read its files. |
 | `functions()`, `function(id)`, `createFunction(name, def)`, `publish(id, def)`, `deleteFunction(id)` | Read, publish and delete functions. Each publish is a new version. |
-| `providers()`, `createProvider(…)`, `publishProvider(…)` | Manage model providers and their keys. |
-| `verifyWebhook(publicKey, headers, body)` | Check a webhook and return its event. |
+| `providers()`, `catalog(provider, key)`, `createProvider(…)`, `publishProvider(…)`, `deleteProvider(id)` | List vendor models, and manage model providers and their keys. |
+| `webhookPublicKeys()` / `verifyWebhook(publicKey, headers, body)` | Read the account's webhook signing key(s) and check a webhook's signature. |
 
 A refused request throws a `JinnError` with the HTTP `status`, a stable `code` and the API's message. Switch on `code`: for example `no_credit`, `suspended` or `not_found`. The [API docs](https://docs.usejinn.com/api#errors) list every code.
 

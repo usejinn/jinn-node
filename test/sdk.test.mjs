@@ -100,3 +100,96 @@ test("logSince reads each part once, eight at a time, wherever a new part is lis
     globalThis.fetch = real;
   }
 });
+
+test("FilesClient lists, reads ranges, writes with 401 reconnect, archives, and closes", async () => {
+  const { Jinn } = await import("../dist/index.js");
+  const real = globalThis.fetch;
+  let sessions = 0, deletes = 0, activeToken = "", expireNext = false;
+  const files = new Map([["/workspace/empty.txt", new Uint8Array()]]);
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method ?? "GET";
+    const auth = init.headers instanceof Headers ? init.headers.get("Authorization") : init.headers?.Authorization;
+    if (method === "POST" && u.pathname === "/v1/machines/mch_1/files") {
+      return new Response(JSON.stringify({ ticket: "tkt_1", relay_url: "https://relay.test/files" }), { status: 201 });
+    }
+    if (method === "POST" && u.pathname === "/files/sessions") {
+      activeToken = `fs_${++sessions}`;
+      return new Response(JSON.stringify({ token: activeToken, idle_seconds: 300 }), { status: 201 });
+    }
+    if (method === "DELETE" && u.pathname === "/files/sessions") {
+      deletes++;
+      activeToken = "";
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname.startsWith("/files/")) {
+      const exp = expireNext;
+      expireNext = false;
+      if (exp || auth !== `Bearer ${activeToken}`) {
+        return new Response(JSON.stringify({ error: { code: "session_expired", message: "expired" } }), { status: 401 });
+      }
+      if (u.pathname === "/files/list") {
+        const cur = u.searchParams.get("cursor");
+        return new Response(JSON.stringify(cur
+          ? { entries: [{ name: "b.txt", type: "file", size: 2 }] }
+          : { entries: [{ name: "a.txt", type: "file", size: 1 }], next_cursor: "p2" }));
+      }
+      if (u.pathname === "/files/raw" && method === "PUT") {
+        const p = u.searchParams.get("path");
+        if (files.has(p) && u.searchParams.get("overwrite") !== "1") {
+          return new Response(JSON.stringify({ error: { code: "already_exists", message: "exists" } }), { status: 409 });
+        }
+        files.set(p, new Uint8Array(init.body));
+        return new Response(null, { status: 204 });
+      }
+      if (u.pathname === "/files/raw" && method === "GET") {
+        const p = u.searchParams.get("path");
+        const data = files.get(p);
+        if (!data) return new Response(JSON.stringify({ error: { code: "not_found", message: "missing" } }), { status: 404 });
+        const rng = init.headers instanceof Headers ? init.headers.get("Range") : init.headers?.Range;
+        if (rng && data.byteLength === 0) return new Response(null, { status: 416 });
+        if (rng) {
+          const m = /^bytes=(\d+)-(\d+)$/.exec(rng);
+          const slice = data.subarray(Number(m[1]), Number(m[2]) + 1);
+          return new Response(slice, { status: 206 });
+        }
+        return new Response(data, { status: 200 });
+      }
+      if (u.pathname === "/files/archive") {
+        return new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), { status: 200 });
+      }
+    }
+    if (method === "POST" && u.pathname === "/v1/catalog") {
+      return new Response(JSON.stringify({ models: [{ id: "gpt-5", name: "GPT-5" }] }));
+    }
+    if (method === "GET" && u.pathname === "/v1/webhooks/public-key") {
+      return new Response(JSON.stringify({ keys: ["whpk_test"] }));
+    }
+    if (method === "GET" && u.pathname === "/v1/machines/mch_1") {
+      return new Response(JSON.stringify({ id: "mch_1", state: "running" }));
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    const jinn = new Jinn({ key: "k", baseURL: "https://api.test" });
+    const fc = await jinn.machineFiles("mch_1", { user: "jinn" });
+    const all = await fc.listAll("/workspace");
+    assert.deepEqual(all.map((e) => e.name), ["a.txt", "b.txt"]);
+    assert.equal((await fc.read("/workspace/empty.txt", { length: 1024 })).byteLength, 0);
+    await fc.write("/workspace/note.txt", "hello world");
+    await assert.rejects(fc.write("/workspace/note.txt", "dup"), (e) => e.code === "already_exists");
+    expireNext = true;
+    await fc.write("/workspace/note.txt", "rewound payload", { overwrite: true });
+    assert.equal(sessions, 2);
+    assert.equal(new TextDecoder().decode(await fc.read("/workspace/note.txt", { offset: 8, length: 7 })), "payload");
+    assert.equal((await fc.archive("/workspace", ["note.txt"])).byteLength, 4);
+    await fc.close();
+    assert.equal(deletes, 1);
+
+    assert.deepEqual((await jinn.catalog("openai", "sk-x")).map((m) => m.id), ["gpt-5"]);
+    assert.deepEqual(await jinn.webhookPublicKeys(), ["whpk_test"]);
+    assert.equal((await jinn.waitMachine("mch_1", ["running"])).state, "running");
+  } finally {
+    globalThis.fetch = real;
+  }
+});
