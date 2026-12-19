@@ -328,6 +328,14 @@ export class Jinn {
   openMachineFiles(machine: string, req?: FilesRequest): Promise<FilesTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/files`, req);
   }
+  /** Request a single-use tunnel ticket for an active run. */
+  openTunnel(run: string, req?: TunnelRequest): Promise<TunnelTicket> {
+    return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/tunnel`, req);
+  }
+  /** Request a single-use tunnel ticket for a running machine. */
+  openMachineTunnel(machine: string, req?: TunnelRequest): Promise<TunnelTicket> {
+    return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/tunnel`, req);
+  }
   /** Open a persistent direct SFTP-backed files session for an active run. */
   runFiles(run: string, req?: FilesRequest): Promise<FilesClient> {
     return FilesClient.connect(() => this.openFiles(run, req));
@@ -567,6 +575,15 @@ export interface FilesRequest { user?: string }
 /** A single-use short-lived ticket for opening a direct files session through ssh.usejinn.com. */
 export interface FilesTicket { ticket: string; relay_url: string }
 
+/** Tunnel frame kinds carried over wss://ssh.usejinn.com/tunnel. */
+export const TUNNEL_OPEN = 1, TUNNEL_OPEN_OK = 2, TUNNEL_OPEN_ERR = 3, TUNNEL_DATA = 4, TUNNEL_CLOSE_WRITE = 5, TUNNEL_CLOSE = 6, TUNNEL_WINDOW = 7;
+
+/** Optional parameters when requesting a multiplexed loopback TCP tunnel ticket. */
+export interface TunnelRequest { user?: string }
+
+/** A single-use short-lived ticket for opening a tunnel session through ssh.usejinn.com/tunnel. */
+export interface TunnelTicket { ticket: string; relay_url: string }
+
 /** One entry returned by the direct files relay (GET /files/list). */
 export interface RemoteFileEntry { name: string; type: "file" | "directory" | "symlink"; size?: number; target?: string }
 
@@ -742,4 +759,35 @@ export function decodeTerminalFrame(frame: ArrayBuffer | Uint8Array): { kind: nu
   const f = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
   if (f.length === 0) throw new Error("jinn: empty terminal frame");
   return { kind: f[0], data: f.subarray(1) };
+}
+
+/** Build the WebSocket URL for a tunnel ticket. */
+export function tunnelURL(t: TunnelTicket): string {
+  const p = new URLSearchParams({ ticket: t.ticket });
+  return `${t.relay_url}?${p}`;
+}
+
+/** Encode one binary tunnel frame: [kind:1][streamID:4][data...]. */
+export function encodeTunnelFrame(kind: number, streamID: number, data?: Uint8Array): Uint8Array {
+  const len = data ? data.byteLength : 0;
+  const out = new Uint8Array(5 + len);
+  out[0] = kind;
+  new DataView(out.buffer).setUint32(1, streamID);
+  if (data) out.set(data, 5);
+  return out;
+}
+
+/** Encode a TUNNEL_OPEN frame targeting remotePort on the VM's loopback. */
+export function encodeTunnelOpen(streamID: number, remotePort: number): Uint8Array {
+  const p = new Uint8Array(2);
+  new DataView(p.buffer).setUint16(0, remotePort);
+  return encodeTunnelFrame(TUNNEL_OPEN, streamID, p);
+}
+
+/** Decode a binary tunnel WebSocket message into kind, streamID, and payload. */
+export function decodeTunnelFrame(frame: ArrayBuffer | Uint8Array): { kind: number; streamID: number; data: Uint8Array } {
+  const f = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
+  if (f.length < 5) throw new Error("jinn: short tunnel frame");
+  const view = new DataView(f.buffer, f.byteOffset, f.byteLength);
+  return { kind: f[0], streamID: view.getUint32(1), data: f.subarray(5) };
 }
