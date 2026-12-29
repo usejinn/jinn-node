@@ -87,6 +87,8 @@ export interface Run {
   };
   /** Counts the run's changes, its commands' included. */
   sequence: number;
+  /** Persistent Ed25519 host public key of the VM ("ssh-ed25519 AAAA..."). */
+  ssh_host_public_key?: string;
   /** When Jinn will end the run to replace its host. */
   maintenance_at?: string;
 }
@@ -140,7 +142,7 @@ export interface Machine {
   image_deleted?: boolean; setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number; idle_minutes: number;
   state: "stopped" | "starting" | "running" | "stopping";
-  active_run?: string; idle_since?: string; ssh?: string; active_connections: number;
+  active_run?: string; idle_since?: string; ssh?: string; ssh_host_public_key?: string; active_connections: number;
   created_at: string; created_by: string;
 }
 export interface MachineRequest {
@@ -330,41 +332,40 @@ export class Jinn {
     return c.result as unknown as FinishResult;
   }
   /**
-   * Request a single-use WebSocket terminal ticket for a running run.
-   * Connect a WebSocket to `terminalURL(ticket, rows, cols)` (binaryType "arraybuffer"),
-   * send `encodeTerminalFrame(TERMINAL_INPUT, bytes)` and `encodeResizeFrame(rows, cols)`,
-   * and decode each message with `decodeTerminalFrame`.
+   * Request a single-use E2E encrypted WebSocket terminal ticket for a ready run.
+   * Generate a keypair with `generateE2EKeyPair()`, send `{ client_pubkey: kp.publicKeyB64, rows, cols }`,
+   * connect to `pipeURL(ticket)`, and verify Frame 0 with `finishE2EHandshake`.
    */
-  openTerminal(run: string, req?: TerminalRequest): Promise<TerminalTicket> {
+  openTerminal(run: string, req: TerminalRequest): Promise<TerminalTicket> {
     return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/terminal`, req);
   }
-  /** Request a single-use WebSocket terminal ticket for a running machine. */
-  openMachineTerminal(machine: string, req?: TerminalRequest): Promise<TerminalTicket> {
+  /** Request a single-use E2E encrypted WebSocket terminal ticket for a running machine. */
+  openMachineTerminal(machine: string, req: TerminalRequest): Promise<TerminalTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/terminal`, req);
   }
-  /** Request a single-use files ticket for an active run. */
-  openFiles(run: string, req?: FilesRequest): Promise<FilesTicket> {
+  /** Request a single-use E2E encrypted files ticket for a ready run. */
+  openFiles(run: string, req: FilesRequest): Promise<FilesTicket> {
     return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/files`, req);
   }
-  /** Request a single-use files ticket for a running machine. */
-  openMachineFiles(machine: string, req?: FilesRequest): Promise<FilesTicket> {
+  /** Request a single-use E2E encrypted files ticket for a running machine. */
+  openMachineFiles(machine: string, req: FilesRequest): Promise<FilesTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/files`, req);
   }
-  /** Request a single-use tunnel ticket for an active run. */
-  openTunnel(run: string, req?: TunnelRequest): Promise<TunnelTicket> {
+  /** Request a single-use E2E encrypted tunnel ticket for a ready run. */
+  openTunnel(run: string, req: TunnelRequest): Promise<TunnelTicket> {
     return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/tunnel`, req);
   }
-  /** Request a single-use tunnel ticket for a running machine. */
-  openMachineTunnel(machine: string, req?: TunnelRequest): Promise<TunnelTicket> {
+  /** Request a single-use E2E encrypted tunnel ticket for a running machine. */
+  openMachineTunnel(machine: string, req: TunnelRequest): Promise<TunnelTicket> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(machine)}/tunnel`, req);
   }
-  /** Open a persistent direct SFTP-backed files session for an active run. */
-  runFiles(run: string, req?: FilesRequest): Promise<FilesClient> {
-    return FilesClient.connect(() => this.openFiles(run, req));
+  /** Open a persistent E2E encrypted files session for a ready run. */
+  runFiles(run: string, req: Omit<FilesRequest, "client_pubkey"> = {}): Promise<FilesClient> {
+    return FilesClient.connect((client_pubkey) => this.openFiles(run, { ...req, client_pubkey }));
   }
-  /** Open a persistent direct SFTP-backed files session for a running machine. */
-  machineFiles(machine: string, req?: FilesRequest): Promise<FilesClient> {
-    return FilesClient.connect(() => this.openMachineFiles(machine, req));
+  /** Open a persistent E2E encrypted files session for a running machine. */
+  machineFiles(machine: string, req: Omit<FilesRequest, "client_pubkey"> = {}): Promise<FilesClient> {
+    return FilesClient.connect((client_pubkey) => this.openMachineFiles(machine, { ...req, client_pubkey }));
   }
 
   /** Authorised SSH public keys for this account. */
@@ -611,75 +612,458 @@ export async function verifyWebhook(publicKey: string, headers: Headers | Record
   throw new Error("jinn: no signature matches");
 }
 
-// ── Terminals ──
-// Plain binary frames ([kind][payload]) over TLS WebSocket to wss://ssh.usejinn.com/terminal.
+// ── End-to-End Encrypted Pipe (wss://ssh.usejinn.com/pipe) ──
+// ECDH P-256 + Ed25519 VM host key authentication + HKDF-SHA256 + AES-256-GCM.
+// jinn-relay copies opaque binary frames and never sees plaintext.
 
-/** Terminal frame kinds. */
+const E2E_DOMAIN = "jinn-e2e-v1";
+const E2E_HKDF_INFO = enc.encode("jinn-e2e-v1 keys");
+const E2E_P256_PUB_BYTES = 65;
+const E2E_ED25519_SIG_BYTES = 64;
+const E2E_SERVER_HELLO_BYTES = E2E_P256_PUB_BYTES + E2E_ED25519_SIG_BYTES;
+const E2E_HEADER_BYTES = 9; // [kind:1][seq:8 BE]
+const E2E_OVERHEAD = E2E_HEADER_BYTES + 16;
+
+/** Ephemeral client P-256 keypair for one E2E pipe session. */
+export interface E2EKeyPair {
+  privateKey: CryptoKey;
+  publicKeyRaw: Uint8Array;
+  publicKeyB64: string;
+}
+
+/** Authenticated AES-256-GCM channel for one E2E pipe session. */
+export interface E2EChannel {
+  seal(kind: number, plaintext?: Uint8Array): Promise<Uint8Array>;
+  open(wire: ArrayBuffer | Uint8Array): Promise<{ kind: number; data: Uint8Array }>;
+}
+
+/** Terminal inner frame kinds carried over an E2E pipe. */
 export const TERMINAL_INPUT = 1, TERMINAL_OUTPUT = 2, TERMINAL_RESIZE = 3, TERMINAL_EXIT = 4;
 
-/** Optional parameters when requesting a WebSocket terminal ticket. */
-export interface TerminalRequest { user?: string }
-
-/** A single-use short-lived ticket for opening a WebSocket terminal session. */
-export interface TerminalTicket { ticket: string; relay_url: string }
-
-/** Optional parameters when requesting a direct files session ticket. */
-export interface FilesRequest { user?: string }
-
-/** A single-use short-lived ticket for opening a direct files session through ssh.usejinn.com. */
-export interface FilesTicket { ticket: string; relay_url: string }
-
-/** Tunnel frame kinds carried over wss://ssh.usejinn.com/tunnel. */
+/** Tunnel inner frame kinds carried over an E2E pipe. */
 export const TUNNEL_OPEN = 1, TUNNEL_OPEN_OK = 2, TUNNEL_OPEN_ERR = 3, TUNNEL_DATA = 4, TUNNEL_CLOSE_WRITE = 5, TUNNEL_CLOSE = 6, TUNNEL_WINDOW = 7;
 
-/** Optional parameters when requesting a multiplexed loopback TCP tunnel ticket. */
-export interface TunnelRequest { user?: string }
+/** Files inner frame kinds carried over an E2E pipe. */
+export const FILE_FRAME_REQ = 10, FILE_FRAME_RESP = 11, FILE_FRAME_DATA = 12, FILE_DATA_FLAG_EOF = 1;
 
-/** A single-use short-lived ticket for opening a tunnel session through ssh.usejinn.com/tunnel. */
-export interface TunnelTicket { ticket: string; relay_url: string }
+/** Request body for opening a single-use E2E terminal ticket. */
+export interface TerminalRequest { user?: string; client_pubkey: string; rows?: number; cols?: number }
 
-/** One entry returned by the direct files relay (GET /files/list). */
+/** A single-use short-lived ticket for opening an E2E encrypted pipe session. */
+export interface PipeTicket { ticket: string; relay_url: string; host_pubkey: string; run: string }
+export type TerminalTicket = PipeTicket;
+
+/** Request body for opening a single-use E2E files ticket. */
+export interface FilesRequest { user?: string; client_pubkey: string }
+export type FilesTicket = PipeTicket;
+
+/** Request body for opening a single-use E2E tunnel ticket. */
+export interface TunnelRequest { user?: string; client_pubkey: string }
+export type TunnelTicket = PipeTicket;
+
+/** One entry returned by the VM's E2E files engine. */
 export interface RemoteFileEntry { name: string; type: "file" | "directory" | "symlink"; size?: number; target?: string }
 
-/** One page of a directory listing from the direct files relay. */
+/** One page of a directory listing from the VM's E2E files engine. */
 export interface RemoteFileList { entries: RemoteFileEntry[]; next_cursor?: string }
 
+function toU8(x: ArrayBuffer | ArrayBufferView | Uint8Array): Uint8Array {
+  if (x instanceof Uint8Array) return x;
+  if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+  return new Uint8Array(x);
+}
+
+function b64urlEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64Decode(str: string): Uint8Array {
+  let norm = str.replace(/-/g, "+").replace(/_/g, "/");
+  while (norm.length % 4) norm += "=";
+  const bin = atob(norm);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+/** Extract the 32-byte raw Ed25519 public key from a canonical "ssh-ed25519 AAAA..." string. */
+export function parseEd25519HostPublicKey(opensshPub: string): Uint8Array {
+  const parts = String(opensshPub || "").trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] !== "ssh-ed25519") {
+    throw new Error("jinn: host_pubkey must be an ssh-ed25519 key");
+  }
+  const blob = b64Decode(parts[1]);
+  if (blob.byteLength < 8) throw new Error("jinn: short ssh-ed25519 blob");
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const tlen = dv.getUint32(0);
+  if (4 + tlen + 4 > blob.byteLength) throw new Error("jinn: truncated ssh-ed25519 blob");
+  const alg = dec.decode(blob.subarray(4, 4 + tlen));
+  if (alg !== "ssh-ed25519") throw new Error(`jinn: unexpected host key type ${alg}`);
+  const klen = dv.getUint32(4 + tlen);
+  if (klen !== 32 || 4 + tlen + 4 + klen !== blob.byteLength) {
+    throw new Error("jinn: invalid Ed25519 host key length");
+  }
+  return blob.subarray(4 + tlen + 4, 4 + tlen + 4 + 32);
+}
+
+/** Generate a fresh ephemeral ECDH P-256 keypair for one E2E pipe session. */
+export async function generateE2EKeyPair(): Promise<E2EKeyPair> {
+  const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  return { privateKey: kp.privateKey, publicKeyRaw: raw, publicKeyB64: b64urlEncode(raw) };
+}
+
+/** Verify the VM's 129-byte signed ServerHello against hostPubOpenSSH and derive AES-256-GCM session keys. */
+export async function finishE2EHandshake(
+  keyPair: E2EKeyPair,
+  hostPubOpenSSH: string,
+  purpose: "terminal" | "files" | "tunnel",
+  runID: string,
+  ticket: string,
+  serverHello: ArrayBuffer | Uint8Array,
+): Promise<E2EChannel> {
+  const hello = toU8(serverHello);
+  if (hello.byteLength !== E2E_SERVER_HELLO_BYTES) {
+    throw new Error(`jinn: invalid ServerHello length ${hello.byteLength}`);
+  }
+  const guestPubRaw = hello.subarray(0, E2E_P256_PUB_BYTES);
+  const sig = hello.subarray(E2E_P256_PUB_BYTES, E2E_SERVER_HELLO_BYTES);
+  const clientPubRaw = toU8(keyPair.publicKeyRaw);
+
+  const hostKeyRaw = parseEd25519HostPublicKey(hostPubOpenSSH);
+  const hostKey = await crypto.subtle.importKey("raw", hostKeyRaw as BufferSource, { name: "Ed25519" }, false, ["verify"]);
+  const zero = new Uint8Array([0]);
+  const transcript = concatBytes(
+    enc.encode(E2E_DOMAIN), zero,
+    enc.encode(purpose), zero,
+    enc.encode(runID), zero,
+    enc.encode(ticket), zero,
+    clientPubRaw, guestPubRaw,
+  );
+  const sigOK = await crypto.subtle.verify({ name: "Ed25519" }, hostKey, sig as BufferSource, transcript as BufferSource);
+  if (!sigOK) throw new Error("jinn: ServerHello signature verification failed");
+
+  const guestPub = await crypto.subtle.importKey("raw", guestPubRaw as BufferSource, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const sharedBits = await crypto.subtle.deriveBits({ name: "ECDH", public: guestPub }, keyPair.privateKey, 256);
+  const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", transcript as BufferSource));
+  const ikm = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveBits"]);
+  const keyMaterial = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: salt as BufferSource, info: E2E_HKDF_INFO as BufferSource },
+    ikm,
+    512,
+  ));
+  const sendKey = await crypto.subtle.importKey("raw", keyMaterial.subarray(0, 32) as BufferSource, { name: "AES-GCM" }, false, ["encrypt"]);
+  const recvKey = await crypto.subtle.importKey("raw", keyMaterial.subarray(32, 64) as BufferSource, { name: "AES-GCM" }, false, ["decrypt"]);
+  let sendSeq = 0n;
+  let recvSeq = 0n;
+
+  const makeNonce = (seq: bigint): Uint8Array => {
+    const n = new Uint8Array(12);
+    new DataView(n.buffer).setBigUint64(4, seq);
+    return n;
+  };
+  const makeAAD = (kind: number, seq: bigint): Uint8Array => {
+    const a = new Uint8Array(E2E_HEADER_BYTES);
+    a[0] = kind & 0xff;
+    new DataView(a.buffer).setBigUint64(1, seq);
+    return a;
+  };
+
+  return {
+    async seal(kind: number, plaintext?: Uint8Array): Promise<Uint8Array> {
+      const plain = plaintext ? toU8(plaintext) : new Uint8Array(0);
+      const seq = sendSeq++;
+      const aad = makeAAD(kind, seq);
+      const ct = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: makeNonce(seq) as BufferSource, additionalData: aad as BufferSource },
+        sendKey,
+        plain as BufferSource,
+      ));
+      return concatBytes(aad, ct);
+    },
+    async open(wire: ArrayBuffer | Uint8Array): Promise<{ kind: number; data: Uint8Array }> {
+      const buf = toU8(wire);
+      if (buf.byteLength < E2E_OVERHEAD) throw new Error("jinn: short e2e wire frame");
+      const kind = buf[0];
+      const seq = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getBigUint64(1);
+      if (seq !== recvSeq) throw new Error(`jinn: unexpected e2e frame sequence ${seq} (want ${recvSeq})`);
+      const aad = buf.subarray(0, E2E_HEADER_BYTES);
+      const ct = buf.subarray(E2E_HEADER_BYTES);
+      const pt = new Uint8Array(await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: makeNonce(seq) as BufferSource, additionalData: aad as BufferSource },
+        recvKey,
+        ct as BufferSource,
+      ));
+      recvSeq++;
+      return { kind, data: pt };
+    },
+  };
+}
+
+/** Build the WebSocket URL for an E2E pipe ticket. */
+export function pipeURL(t: PipeTicket): string {
+  const p = new URLSearchParams({ ticket: t.ticket });
+  return `${t.relay_url}?${p}`;
+}
+
+/** Alias for `pipeURL`. */
+export const terminalURL = pipeURL;
+/** Alias for `pipeURL`. */
+export const tunnelURL = pipeURL;
+
+/** Encode the 4-byte payload ([rows:2 BE][cols:2 BE]) for a TERMINAL_RESIZE E2E frame. */
+export function encodeResizePayload(rows: number, cols: number): Uint8Array {
+  const out = new Uint8Array(4);
+  const v = new DataView(out.buffer);
+  v.setUint16(0, rows);
+  v.setUint16(2, cols);
+  return out;
+}
+
+/** Encode the E2E frame payload [streamID:4 BE][data...] for a TUNNEL_* frame. */
+export function encodeTunnelPayload(streamID: number, data?: Uint8Array): Uint8Array {
+  const len = data ? data.byteLength : 0;
+  const out = new Uint8Array(4 + len);
+  new DataView(out.buffer).setUint32(0, streamID);
+  if (data) out.set(data, 4);
+  return out;
+}
+
+/** Encode the payload for a TUNNEL_OPEN E2E frame targeting remotePort on VM loopback. */
+export function encodeTunnelOpenPayload(streamID: number, remotePort: number): Uint8Array {
+  const p = new Uint8Array(2);
+  new DataView(p.buffer).setUint16(0, remotePort);
+  return encodeTunnelPayload(streamID, p);
+}
+
+/** Encode the payload for a TUNNEL_WINDOW E2E frame. */
+export function encodeTunnelWindowPayload(streamID: number, delta: number): Uint8Array {
+  const p = new Uint8Array(4);
+  new DataView(p.buffer).setUint32(0, delta);
+  return encodeTunnelPayload(streamID, p);
+}
+
+/** Split an E2E TUNNEL_* frame payload into streamID and data. */
+export function decodeTunnelPayload(payload: ArrayBuffer | Uint8Array): { streamID: number; data: Uint8Array } {
+  const f = toU8(payload);
+  if (f.byteLength < 4) throw new Error("jinn: short tunnel payload");
+  const view = new DataView(f.buffer, f.byteOffset, f.byteLength);
+  return { streamID: view.getUint32(0), data: f.subarray(4) };
+}
+
+interface FileRPCResponse {
+  ok?: boolean;
+  status?: number;
+  code?: string;
+  error?: string;
+  path?: string;
+  entries?: RemoteFileEntry[];
+  next_cursor?: string;
+  truncated?: boolean;
+  entry?: RemoteFileEntry;
+  size?: number;
+  offset?: number;
+  length?: number;
+  bytes?: number;
+  content_type?: string;
+}
+
+interface PendingFileCall {
+  resolveResp: (r: FileRPCResponse) => void;
+  rejectResp: (e: Error) => void;
+  onData?: (chunk: Uint8Array, eof: boolean) => void;
+  onError?: (e: Error) => void;
+  stream: boolean;
+}
+
+class FilesPipeConn {
+  private nextID = 1;
+  private sendQueue: Promise<void> = Promise.resolve();
+  private recvQueue: Promise<void> = Promise.resolve();
+  private pending = new Map<number, PendingFileCall>();
+  closed = false;
+  private closeErr: Error = new Error("jinn: files pipe closed");
+
+  private constructor(private readonly ws: WebSocket, private readonly ch: E2EChannel) {
+    ws.addEventListener("message", (ev: MessageEvent) => {
+      const raw = ev.data;
+      this.recvQueue = this.recvQueue.then(async () => {
+        const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Blob ? new Uint8Array(await raw.arrayBuffer()) : toU8(raw);
+        const f = await this.ch.open(bytes);
+        this.dispatch(f.kind, f.data);
+      }).catch((e) => {
+        this.failAll(e instanceof Error ? e : new Error(String(e)));
+        try { this.ws.close(); } catch { /* ignore */ }
+      });
+    });
+    ws.addEventListener("close", () => this.failAll(new Error("jinn: files pipe closed")));
+    ws.addEventListener("error", () => this.failAll(new Error("jinn: files pipe error")));
+  }
+
+  static async dial(ticket: FilesTicket, kp: E2EKeyPair, WSImpl: typeof WebSocket): Promise<FilesPipeConn> {
+    return new Promise<FilesPipeConn>((resolve, reject) => {
+      const ws = new WSImpl(pipeURL(ticket));
+      ws.binaryType = "arraybuffer";
+      let settled = false;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch { /* ignore */ }
+        reject(err);
+      };
+      const onHello = async (ev: MessageEvent) => {
+        ws.removeEventListener("message", onHello);
+        ws.removeEventListener("error", onErr);
+        ws.removeEventListener("close", onClose);
+        try {
+          const raw = ev.data;
+          const hello = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Blob ? new Uint8Array(await raw.arrayBuffer()) : toU8(raw);
+          const ch = await finishE2EHandshake(kp, ticket.host_pubkey, "files", ticket.run, ticket.ticket, hello);
+          settled = true;
+          resolve(new FilesPipeConn(ws, ch));
+        } catch (e) {
+          fail(e instanceof Error ? e : new Error(String(e)));
+        }
+      };
+      const onErr = () => fail(new Error("jinn: files websocket connect failed"));
+      const onClose = () => fail(new Error("jinn: files websocket closed before ServerHello"));
+      ws.addEventListener("message", onHello);
+      ws.addEventListener("error", onErr);
+      ws.addEventListener("close", onClose);
+    });
+  }
+
+  private dispatch(kind: number, payload: Uint8Array): void {
+    if (payload.byteLength < 4) return;
+    const reqID = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0);
+    const body = payload.subarray(4);
+    const p = this.pending.get(reqID);
+    if (!p) return;
+
+    if (kind === FILE_FRAME_RESP) {
+      const resp = JSON.parse(dec.decode(body)) as FileRPCResponse;
+      if (!p.stream || !resp.ok) this.pending.delete(reqID);
+      p.resolveResp(resp);
+      if (p.stream && !resp.ok) p.onError?.(fileRPCError(resp));
+    } else if (kind === FILE_FRAME_DATA && body.byteLength >= 1) {
+      const eof = (body[0] & FILE_DATA_FLAG_EOF) !== 0;
+      const chunk = body.subarray(1);
+      if (eof) this.pending.delete(reqID);
+      p.onData?.(chunk, eof);
+    }
+  }
+
+  private failAll(err: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeErr = err;
+    for (const p of this.pending.values()) {
+      p.rejectResp(err);
+      p.onError?.(err);
+    }
+    this.pending.clear();
+  }
+
+  sendFrame(kind: number, payload: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.reject(this.closeErr);
+    const next = this.sendQueue.then(async () => {
+      if (this.closed) throw this.closeErr;
+      const wire = await this.ch.seal(kind, payload);
+      this.ws.send(wire as BufferSource);
+    });
+    this.sendQueue = next.catch(() => {});
+    return next;
+  }
+
+  sendReq(req: Record<string, unknown>, stream: boolean, onData?: (chunk: Uint8Array, eof: boolean) => void, onError?: (e: Error) => void): { id: number; resp: Promise<FileRPCResponse> } {
+    const id = this.nextID++;
+    let resolveResp!: (r: FileRPCResponse) => void;
+    let rejectResp!: (e: Error) => void;
+    const resp = new Promise<FileRPCResponse>((res, rej) => { resolveResp = res; rejectResp = rej; });
+    if (this.closed) {
+      rejectResp(this.closeErr);
+      return { id, resp };
+    }
+    this.pending.set(id, { resolveResp, rejectResp, onData, onError, stream });
+    const body = enc.encode(JSON.stringify(req));
+    const frame = new Uint8Array(4 + body.byteLength);
+    new DataView(frame.buffer).setUint32(0, id);
+    frame.set(body, 4);
+    this.sendFrame(FILE_FRAME_REQ, frame).catch((e) => {
+      this.pending.delete(id);
+      rejectResp(e instanceof Error ? e : new Error(String(e)));
+    });
+    return { id, resp };
+  }
+
+  sendData(reqID: number, eof: boolean, chunk: Uint8Array): Promise<void> {
+    const frame = new Uint8Array(5 + chunk.byteLength);
+    new DataView(frame.buffer).setUint32(0, reqID);
+    frame[4] = eof ? FILE_DATA_FLAG_EOF : 0;
+    frame.set(chunk, 5);
+    return this.sendFrame(FILE_FRAME_DATA, frame);
+  }
+
+  close(): void {
+    this.failAll(new Error("jinn: files session closed"));
+    try { this.ws.close(); } catch { /* ignore */ }
+  }
+}
+
+function fileRPCError(resp: FileRPCResponse): JinnError {
+  return new JinnError(resp.status || 500, resp.error || resp.code || `files error ${resp.status || 500}`, resp.code || "");
+}
+
 /**
- * Direct SFTP-backed files session against ssh.usejinn.com/files.
- * Deduplicates concurrent reconnects and retries once on HTTP 401 (idle expiry).
+ * End-to-end encrypted files session against the VM's jinn-guest via wss://ssh.usejinn.com/pipe.
+ * Deduplicates concurrent reconnects and retries once if the pipe closes.
  * Call `close()` when done to release the VM's activity lease immediately.
  */
 export class FilesClient {
-  private relayURL = "";
-  private token = "";
-  private opening: Promise<{ relayURL: string; token: string }> | null = null;
+  private conn: FilesPipeConn | null = null;
+  private opening: Promise<FilesPipeConn> | null = null;
 
-  private constructor(private readonly openTicket: () => Promise<FilesTicket>) {}
+  private constructor(
+    private readonly openTicket: (clientPub: string) => Promise<FilesTicket>,
+    private readonly WSImpl: typeof WebSocket,
+  ) {}
 
-  /** Open a new files session immediately from a ticket-minting function. */
-  static async connect(openTicket: () => Promise<FilesTicket>): Promise<FilesClient> {
-    const fc = new FilesClient(openTicket);
-    await fc.ensureSession("");
+  /** Open a new E2E files session immediately from a ticket-minting function. */
+  static async connect(
+    openTicket: (clientPub: string) => Promise<FilesTicket>,
+    opts: { WebSocket?: typeof WebSocket } = {},
+  ): Promise<FilesClient> {
+    const WSImpl = opts.WebSocket ?? globalThis.WebSocket;
+    if (!WSImpl) throw new Error("jinn: global WebSocket is unavailable (requires Node 22+ or browser)");
+    const fc = new FilesClient(openTicket, WSImpl);
+    await fc.ensureConn(null);
     return fc;
   }
 
-  private async ensureSession(staleToken: string): Promise<{ relayURL: string; token: string }> {
-    if (this.token && this.token !== staleToken) return { relayURL: this.relayURL, token: this.token };
+  private async ensureConn(stale: FilesPipeConn | null): Promise<FilesPipeConn> {
+    if (this.conn && this.conn !== stale && !this.conn.closed) return this.conn;
     if (this.opening) return this.opening;
     this.opening = (async () => {
-      const t = await this.openTicket();
-      const base = t.relay_url.replace(/\/+$/, "");
-      const res = await fetch(`${base}/sessions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ticket: t.ticket }),
-      });
-      if (!res.ok) throw await parseFilesError(res);
-      const data = (await res.json()) as { token?: string };
-      if (!data.token) throw new Error("jinn: files relay returned no session token");
-      this.relayURL = base;
-      this.token = data.token;
-      return { relayURL: base, token: data.token };
+      if (this.conn) { this.conn.close(); this.conn = null; }
+      const kp = await generateE2EKeyPair();
+      const ticket = await this.openTicket(kp.publicKeyB64);
+      const c = await FilesPipeConn.dial(ticket, kp, this.WSImpl);
+      this.conn = c;
+      return c;
     })();
     try {
       return await this.opening;
@@ -688,30 +1072,27 @@ export class FilesClient {
     }
   }
 
-  private async request(pathAndQuery: string, init: RequestInit = {}): Promise<Response> {
-    let stale = "";
+  private async rpc(req: Record<string, unknown>): Promise<FileRPCResponse> {
+    let stale: FilesPipeConn | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const { relayURL, token } = await this.ensureSession(stale);
-      const headers = new Headers(init.headers);
-      headers.set("Authorization", `Bearer ${token}`);
-      const res = await fetch(relayURL + pathAndQuery, { ...init, headers });
-      if (res.status === 401 && attempt === 0) {
-        stale = token;
-        continue;
+      const c = await this.ensureConn(stale);
+      try {
+        const { resp } = c.sendReq(req, false);
+        const r = await resp;
+        if (!r.ok) throw fileRPCError(r);
+        return r;
+      } catch (e) {
+        if (e instanceof JinnError || attempt > 0) throw e;
+        stale = c;
       }
-      return res;
     }
-    throw new JinnError(401, "files session expired", "session_expired");
+    throw new Error("jinn: files pipe closed");
   }
 
   /** List one page of entries in `path`. */
   async list(path: string, opts: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<RemoteFileList> {
-    const p = new URLSearchParams({ path });
-    if (opts.cursor) p.set("cursor", opts.cursor);
-    if (opts.limit && opts.limit > 0) p.set("limit", String(opts.limit));
-    const res = await this.request(`/list?${p}`, { signal: opts.signal });
-    if (!res.ok) throw await parseFilesError(res);
-    return (await res.json()) as RemoteFileList;
+    const r = await this.rpc({ op: "list", path, cursor: opts.cursor, limit: opts.limit });
+    return { entries: r.entries ?? [], next_cursor: r.next_cursor };
   }
 
   /** List every entry in `path` across all pages. */
@@ -726,18 +1107,47 @@ export class FilesClient {
     }
   }
 
-  /** Stream `path` directly as a Fetch Response (supports optional byte range). */
+  /** Stat metadata for `path`. */
+  async stat(path: string): Promise<RemoteFileEntry> {
+    const r = await this.rpc({ op: "stat", path });
+    if (!r.entry) throw new Error("jinn: empty stat response");
+    return r.entry;
+  }
+
+  /** Stream `path` as a Fetch Response (supports optional byte range). */
   async readStream(path: string, opts: { offset?: number; length?: number; signal?: AbortSignal } = {}): Promise<Response> {
-    const p = new URLSearchParams({ path });
-    const headers: Record<string, string> = {};
     const offset = opts.offset ?? 0;
     const length = opts.length ?? 0;
-    if (length > 0) headers["Range"] = `bytes=${offset}-${offset + length - 1}`;
-    else if (offset > 0) headers["Range"] = `bytes=${offset}-`;
-    const res = await this.request(`/raw?${p}`, { headers, signal: opts.signal });
-    if (res.status === 416 && headers["Range"]) return new Response(new Uint8Array(), { status: 200 });
-    if (!res.ok) throw await parseFilesError(res);
-    return res;
+    let stale: FilesPipeConn | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const c = await this.ensureConn(stale);
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({ start(controller) { ctrl = controller; } });
+      try {
+        const { resp } = c.sendReq(
+          { op: "read", path, offset, length },
+          true,
+          (chunk, eof) => {
+            if (chunk.byteLength > 0) ctrl.enqueue(chunk.slice());
+            if (eof) ctrl.close();
+          },
+          (err) => { try { ctrl.error(err); } catch { /* ignore */ } },
+        );
+        const r = await resp;
+        if (!r.ok) {
+          if (r.status === 416 && (offset > 0 || length > 0)) return new Response(new Uint8Array(), { status: 200 });
+          throw fileRPCError(r);
+        }
+        return new Response(stream, {
+          status: 200,
+          headers: r.content_type ? { "Content-Type": r.content_type } : undefined,
+        });
+      } catch (e) {
+        if (e instanceof JinnError || attempt > 0) throw e;
+        stale = c;
+      }
+    }
+    throw new Error("jinn: files pipe closed");
   }
 
   /** Read `path` (or a byte range of it) into a Uint8Array. */
@@ -748,100 +1158,69 @@ export class FilesClient {
 
   /** Write bytes or UTF-8 text to `path`. Set `overwrite: true` to replace an existing file atomically. */
   async write(path: string, data: Uint8Array | string, opts: { overwrite?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-    const p = new URLSearchParams({ path });
-    if (opts.overwrite) p.set("overwrite", "1");
     const body = typeof data === "string" ? enc.encode(data) : data;
-    const res = await this.request(`/raw?${p}`, { method: "PUT", body: body as BodyInit, signal: opts.signal });
-    if (!res.ok) throw await parseFilesError(res);
+    let stale: FilesPipeConn | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const c = await this.ensureConn(stale);
+      try {
+        const { id, resp } = c.sendReq({ op: "write", path, overwrite: !!opts.overwrite }, false);
+        resp.catch(() => {}); // handled below if sendData throws or pipe drops mid-stream
+        const chunkSize = 32 * 1024;
+        if (body.byteLength === 0) {
+          await c.sendData(id, true, new Uint8Array(0));
+        } else {
+          for (let off = 0; off < body.byteLength; off += chunkSize) {
+            const end = Math.min(off + chunkSize, body.byteLength);
+            await c.sendData(id, end >= body.byteLength, body.subarray(off, end));
+          }
+        }
+        const r = await resp;
+        if (!r.ok) throw fileRPCError(r);
+        return;
+      } catch (e) {
+        if (e instanceof JinnError || attempt > 0) throw e;
+        stale = c;
+      }
+    }
   }
 
-  /** Download a zip archive of the named files in `dir`. */
-  async archive(dir: string, files: string[], signal?: AbortSignal): Promise<Uint8Array> {
-    const p = new URLSearchParams({ dir });
-    for (const f of files) p.append("file", f);
-    const res = await this.request(`/archive?${p}`, { signal });
-    if (!res.ok) throw await parseFilesError(res);
-    return new Uint8Array(await res.arrayBuffer());
+  /** Download an E2E encrypted zip archive of the named files in `dir`. */
+  async archive(dir: string, files: string[]): Promise<Uint8Array> {
+    let stale: FilesPipeConn | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const c = await this.ensureConn(stale);
+      const chunks: Uint8Array[] = [];
+      let resolveDone!: () => void;
+      let rejectDone!: (e: Error) => void;
+      const done = new Promise<void>((res, rej) => { resolveDone = res; rejectDone = rej; });
+      done.catch(() => {});
+      try {
+        const { resp } = c.sendReq(
+          { op: "archive", dir, files },
+          true,
+          (chunk, eof) => {
+            if (chunk.byteLength > 0) chunks.push(chunk.slice());
+            if (eof) resolveDone();
+          },
+          (err) => rejectDone(err),
+        );
+        const r = await resp;
+        if (!r.ok) throw fileRPCError(r);
+        await done;
+        return concatBytes(...chunks);
+      } catch (e) {
+        if (e instanceof JinnError || attempt > 0) throw e;
+        stale = c;
+      }
+    }
+    throw new Error("jinn: files pipe closed");
   }
 
-  /** Close the relay session and release the VM's activity lease. */
+  /** Close the E2E files pipe and release the VM's activity lease. */
   async close(): Promise<void> {
-    const base = this.relayURL, token = this.token;
-    this.relayURL = "";
-    this.token = "";
-    if (!base || !token) return;
-    await fetch(`${base}/sessions`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+    if (this.conn) {
+      this.conn.close();
+      this.conn = null;
+    }
   }
-}
-
-async function parseFilesError(res: Response): Promise<JinnError> {
-  const text = await res.text();
-  try {
-    const j = JSON.parse(text) as { error?: { code?: string; message?: string } | string; code?: string };
-    if (j.error && typeof j.error === "object") return new JinnError(res.status, j.error.message || text, j.error.code || "");
-    if (typeof j.error === "string") return new JinnError(res.status, j.error, j.code || "");
-  } catch { /* non-JSON body */ }
-  return new JinnError(res.status, text || res.statusText);
-}
-
-/** Build the WebSocket URL for a terminal ticket with initial rows and columns. */
-export function terminalURL(t: TerminalTicket, rows: number, cols: number): string {
-  const p = new URLSearchParams({ ticket: t.ticket, rows: String(rows), cols: String(cols) });
-  return `${t.relay_url}?${p}`;
-}
-
-/** Encode one binary terminal frame: [kind][data]. */
-export function encodeTerminalFrame(kind: number, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(1 + data.byteLength);
-  out[0] = kind;
-  out.set(data, 1);
-  return out;
-}
-
-/** Encode a terminal resize frame. */
-export function encodeResizeFrame(rows: number, cols: number): Uint8Array {
-  const out = new Uint8Array(5);
-  out[0] = TERMINAL_RESIZE;
-  const v = new DataView(out.buffer);
-  v.setUint16(1, rows);
-  v.setUint16(3, cols);
-  return out;
-}
-
-/** Decode a binary terminal WebSocket message into kind and payload. */
-export function decodeTerminalFrame(frame: ArrayBuffer | Uint8Array): { kind: number; data: Uint8Array } {
-  const f = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
-  if (f.length === 0) throw new Error("jinn: empty terminal frame");
-  return { kind: f[0], data: f.subarray(1) };
-}
-
-/** Build the WebSocket URL for a tunnel ticket. */
-export function tunnelURL(t: TunnelTicket): string {
-  const p = new URLSearchParams({ ticket: t.ticket });
-  return `${t.relay_url}?${p}`;
-}
-
-/** Encode one binary tunnel frame: [kind:1][streamID:4][data...]. */
-export function encodeTunnelFrame(kind: number, streamID: number, data?: Uint8Array): Uint8Array {
-  const len = data ? data.byteLength : 0;
-  const out = new Uint8Array(5 + len);
-  out[0] = kind;
-  new DataView(out.buffer).setUint32(1, streamID);
-  if (data) out.set(data, 5);
-  return out;
-}
-
-/** Encode a TUNNEL_OPEN frame targeting remotePort on the VM's loopback. */
-export function encodeTunnelOpen(streamID: number, remotePort: number): Uint8Array {
-  const p = new Uint8Array(2);
-  new DataView(p.buffer).setUint16(0, remotePort);
-  return encodeTunnelFrame(TUNNEL_OPEN, streamID, p);
-}
-
-/** Decode a binary tunnel WebSocket message into kind, streamID, and payload. */
-export function decodeTunnelFrame(frame: ArrayBuffer | Uint8Array): { kind: number; streamID: number; data: Uint8Array } {
-  const f = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
-  if (f.length < 5) throw new Error("jinn: short tunnel frame");
-  const view = new DataView(f.buffer, f.byteOffset, f.byteLength);
-  return { kind: f[0], streamID: view.getUint32(1), data: f.subarray(5) };
 }
