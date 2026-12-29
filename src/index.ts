@@ -56,6 +56,8 @@ export interface Definition {
   output_manifest?: ManifestEntry[];
   /** Save the run's disk as an image when it succeeds, and when Jinn stops it. */
   output_image?: boolean;
+  /** Optional BYO host pool name; omit for Jinn-managed compute. */
+  pool?: string;
   agent?: Agent;
   /** What the caller calls this published version. */
   external_reference?: string;
@@ -73,7 +75,7 @@ export interface Run {
   id: string; account: string; function?: string; version?: number; machine?: string;
   /** The disk the run booted. */
   image: string; size: Size; agent: boolean; provider?: string;
-  prompt?: string; input?: string; webhook?: string; external_reference?: string;
+  prompt?: string; input?: string; webhook?: string; external_reference?: string; pool?: string;
   state: "queued" | "running" | "succeeded" | "failed";
   created_at: string; created_by: string; started_at?: string; ready_at?: string; finishing_at?: string; ended_at?: string;
   failure?: Failure; detail?: string; message?: string;
@@ -94,6 +96,8 @@ export interface RunRequest {
   prompt?: string;
   /** The disk to boot instead of the function's. */
   image?: string;
+  /** Optional BYO host pool name overriding the function's pool. */
+  pool?: string;
   /** Added to the function's variables; a name the function has takes this value. */
   environment?: EnvVar[];
   input?: string; webhook?: string; external_reference?: string;
@@ -124,6 +128,7 @@ export interface Command {
 }
 export interface Image {
   id: string; base?: boolean; run?: string; function?: string; external_reference?: string;
+  storage?: "managed" | "zero_knowledge"; arch?: string; pool?: string; last_host?: string;
   sha256: string; bytes: number; disk_bytes: number; created_at: string;
 }
 export interface SSHKey {
@@ -131,7 +136,7 @@ export interface SSHKey {
 }
 export interface SSHKeyRequest { name: string; public_key: string }
 export interface Machine {
-  id: string; account: string; slug: string; name?: string; size: Size; image: string;
+  id: string; account: string; slug: string; name?: string; pool?: string; size: Size; image: string;
   image_deleted?: boolean; setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number; idle_minutes: number;
   state: "stopped" | "starting" | "running" | "stopping";
@@ -139,15 +144,32 @@ export interface Machine {
   created_at: string; created_by: string;
 }
 export interface MachineRequest {
-  name?: string; size?: Size; image?: string; idle_minutes?: number;
+  name?: string; pool?: string; size?: Size; image?: string; idle_minutes?: number;
   setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number;
 }
 export interface MachineUpdateRequest {
-  name?: string; size?: Size; idle_minutes?: number;
+  name?: string; pool?: string; size?: Size; idle_minutes?: number;
   setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number;
 }
+export interface Pool {
+  account: string; name: string; arch: string; storage: "managed" | "zero_knowledge";
+  fallback?: "" | "managed"; online_hosts: number; total_hosts: number;
+  memory_mib: number; free_memory_mib: number; vcpus: number;
+  created_at: string; created_by: string;
+}
+export interface PoolDetail extends Pool { hosts: Host[] }
+export interface PoolRequest { name: string; arch?: string; storage?: "managed" | "zero_knowledge"; fallback?: "" | "managed" }
+export interface PoolUpdateRequest { fallback?: "" | "managed" }
+export interface Host {
+  id: string; account?: string; pool: string; name?: string; arch?: string;
+  memory_mib?: number; free_memory_mib?: number; vcpus?: number;
+  draining?: boolean; admin_draining?: boolean; online?: boolean;
+  last_seen_at?: string; created_at: string; revoked_at?: string;
+}
+export interface HostRequest { pool: string; name?: string }
+export interface HostCreated { host: Host; token: string; runner_url: string; relay_url: string }
 export interface MachineStartRequest {
   environment?: EnvVar[]; webhook?: string; external_reference?: string;
 }
@@ -383,6 +405,38 @@ export class Jinn {
   }
   heartbeatMachine(id: string, req?: MachineHeartbeatRequest): Promise<Machine> {
     return this.call("POST", `/v1/machines/${encodeURIComponent(id)}/heartbeat`, req);
+  }
+  /** BYO host pools and registered hosts. */
+  async pools(): Promise<Pool[]> {
+    return (await this.call<{ pools: Pool[] }>("GET", "/v1/pools")).pools;
+  }
+  createPool(req: PoolRequest): Promise<Pool> {
+    return this.call("POST", "/v1/pools", req);
+  }
+  pool(name: string): Promise<PoolDetail> {
+    return this.call("GET", `/v1/pools/${encodeURIComponent(name)}`);
+  }
+  updatePool(name: string, req: PoolUpdateRequest): Promise<Pool> {
+    return this.call("PATCH", `/v1/pools/${encodeURIComponent(name)}`, req);
+  }
+  async deletePool(name: string): Promise<void> {
+    await this.call("DELETE", `/v1/pools/${encodeURIComponent(name)}`);
+  }
+  async hosts(pool?: string): Promise<Host[]> {
+    const q = pool ? `?pool=${encodeURIComponent(pool)}` : "";
+    return (await this.call<{ hosts: Host[] }>("GET", `/v1/hosts${q}`)).hosts;
+  }
+  createHost(req: HostRequest): Promise<HostCreated> {
+    return this.call("POST", "/v1/hosts", req);
+  }
+  drainHost(id: string): Promise<Host> {
+    return this.call("POST", `/v1/hosts/${encodeURIComponent(id)}/drain`);
+  }
+  undrainHost(id: string): Promise<Host> {
+    return this.call("POST", `/v1/hosts/${encodeURIComponent(id)}/undrain`);
+  }
+  async deleteHost(id: string): Promise<void> {
+    await this.call("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
   }
   /** Poll a machine every two seconds until its state matches one of `states`, or until it settles (not starting or stopping) when `states` is omitted. */
   async waitMachine(id: string, states?: Machine["state"][], signal?: AbortSignal): Promise<Machine> {
