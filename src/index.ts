@@ -193,11 +193,12 @@ export class Jinn {
     this.baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
   }
 
-  private async call<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+  private async call<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
     const res = await fetch(this.baseURL + path, {
       method,
       headers: { Authorization: `Bearer ${this.key}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
     const text = await res.text();
     if (!res.ok) {
@@ -247,25 +248,25 @@ export class Jinn {
     return this.call("POST", `/v1/functions/${encodeURIComponent(fn)}/runs`, body,
       idempotency_key === undefined ? {} : { "Idempotency-Key": idempotency_key });
   }
-  run(id: string): Promise<Run> {
-    return this.call("GET", `/v1/runs/${encodeURIComponent(id)}`);
+  run(id: string, signal?: AbortSignal): Promise<Run> {
+    return this.call("GET", `/v1/runs/${encodeURIComponent(id)}`, undefined, {}, signal);
   }
   /** Read the run every five seconds until it has its result. */
   async wait(id: string, signal?: AbortSignal): Promise<Run> {
     for (;;) {
-      const r = await this.run(id);
-      if (r.state === "succeeded" || r.state === "failed") return r;
       signal?.throwIfAborted();
-      await new Promise((ok) => setTimeout(ok, 5000));
+      const r = await this.run(id, signal);
+      if (r.state === "succeeded" || r.state === "failed") return r;
+      await sleep(5000, signal);
     }
   }
   /** Read the run every two seconds until its setup has finished, or it ended. */
   async waitReady(id: string, signal?: AbortSignal): Promise<Run> {
     for (;;) {
-      const r = await this.run(id);
-      if (r.ready_at || r.state === "succeeded" || r.state === "failed") return r;
       signal?.throwIfAborted();
-      await new Promise((ok) => setTimeout(ok, 2000));
+      const r = await this.run(id, signal);
+      if (r.ready_at || r.state === "succeeded" || r.state === "failed") return r;
+      await sleep(2000, signal);
     }
   }
 
@@ -274,16 +275,16 @@ export class Jinn {
     return this.call("POST", `/v1/runs/${encodeURIComponent(run)}/commands`, { kind, arguments: args });
   }
   /** Read a command, waiting up to waitSeconds (at most 25) for it to end. */
-  command(run: string, id: string, waitSeconds = 0): Promise<Command> {
+  command(run: string, id: string, waitSeconds = 0, signal?: AbortSignal): Promise<Command> {
     const w = waitSeconds > 0 ? `?wait=${Math.min(25, Math.floor(waitSeconds))}` : "";
-    return this.call("GET", `/v1/runs/${encodeURIComponent(run)}/commands/${encodeURIComponent(id)}${w}`);
+    return this.call("GET", `/v1/runs/${encodeURIComponent(run)}/commands/${encodeURIComponent(id)}${w}`, undefined, {}, signal);
   }
   /** Read a command until it ends. */
   async waitCommand(run: string, id: string, signal?: AbortSignal): Promise<Command> {
     for (;;) {
-      const c = await this.command(run, id, 25);
-      if (c.state === "succeeded" || c.state === "failed" || c.state === "cancelled") return c;
       signal?.throwIfAborted();
+      const c = await this.command(run, id, 25, signal);
+      if (c.state === "succeeded" || c.state === "failed" || c.state === "cancelled") return c;
     }
   }
   /** The run's commands that changed after a sequence, in order, about 4 MiB at most, and the sequence to send as the next since. */
@@ -386,8 +387,8 @@ export class Jinn {
   createMachine(req: MachineRequest = {}): Promise<Machine> {
     return this.call("POST", "/v1/machines", req);
   }
-  machine(id: string): Promise<Machine> {
-    return this.call("GET", `/v1/machines/${encodeURIComponent(id)}`);
+  machine(id: string, signal?: AbortSignal): Promise<Machine> {
+    return this.call("GET", `/v1/machines/${encodeURIComponent(id)}`, undefined, {}, signal);
   }
   updateMachine(id: string, req: MachineUpdateRequest): Promise<Machine> {
     return this.call("PATCH", `/v1/machines/${encodeURIComponent(id)}`, req);
@@ -442,10 +443,10 @@ export class Jinn {
   /** Poll a machine every two seconds until its state matches one of `states`, or until it settles (not starting or stopping) when `states` is omitted. */
   async waitMachine(id: string, states?: Machine["state"][], signal?: AbortSignal): Promise<Machine> {
     for (;;) {
-      const m = await this.machine(id);
-      if (!states?.length ? (m.state !== "starting" && m.state !== "stopping") : states.includes(m.state)) return m;
       signal?.throwIfAborted();
-      await new Promise((ok) => setTimeout(ok, 2000));
+      const m = await this.machine(id, signal);
+      if (!states?.length ? (m.state !== "starting" && m.state !== "stopping") : states.includes(m.state)) return m;
+      await sleep(2000, signal);
     }
   }
   /** Runs newest first, a page at a time. A run key must name a function. */
@@ -523,6 +524,45 @@ export class Jinn {
   async webhookPublicKeys(): Promise<string[]> {
     return (await this.call<{ keys: string[] }>("GET", "/v1/webhooks/public-key")).keys;
   }
+}
+
+function abortError(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortError(signal!));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal, onAbort?: () => void): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    onAbort?.();
+    p.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      onAbort?.();
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener("abort", abort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", abort); reject(e); },
+    );
+  });
 }
 
 async function sha256(data: Uint8Array): Promise<string> {
@@ -1018,6 +1058,10 @@ class FilesPipeConn {
     return this.sendFrame(FILE_FRAME_DATA, frame);
   }
 
+  cancelPending(reqID: number): void {
+    this.pending.delete(reqID);
+  }
+
   close(): void {
     this.failAll(new Error("jinn: files session closed"));
     try { this.ws.close(); } catch { /* ignore */ }
@@ -1072,17 +1116,18 @@ export class FilesClient {
     }
   }
 
-  private async rpc(req: Record<string, unknown>): Promise<FileRPCResponse> {
+  private async rpc(req: Record<string, unknown>, signal?: AbortSignal): Promise<FileRPCResponse> {
     let stale: FilesPipeConn | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const c = await this.ensureConn(stale);
+      signal?.throwIfAborted();
+      const c: FilesPipeConn = await raceAbort(this.ensureConn(stale), signal);
       try {
-        const { resp } = c.sendReq(req, false);
-        const r = await resp;
+        const { id, resp } = c.sendReq(req, false);
+        const r = await raceAbort(resp, signal, () => c.cancelPending(id));
         if (!r.ok) throw fileRPCError(r);
         return r;
       } catch (e) {
-        if (e instanceof JinnError || attempt > 0) throw e;
+        if (signal?.aborted || e instanceof JinnError || attempt > 0) throw e;
         stale = c;
       }
     }
@@ -1091,7 +1136,7 @@ export class FilesClient {
 
   /** List one page of entries in `path`. */
   async list(path: string, opts: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<RemoteFileList> {
-    const r = await this.rpc({ op: "list", path, cursor: opts.cursor, limit: opts.limit });
+    const r = await this.rpc({ op: "list", path, cursor: opts.cursor, limit: opts.limit }, opts.signal);
     return { entries: r.entries ?? [], next_cursor: r.next_cursor };
   }
 
@@ -1100,6 +1145,7 @@ export class FilesClient {
     const all: RemoteFileEntry[] = [];
     let cursor = "";
     while (true) {
+      signal?.throwIfAborted();
       const page = await this.list(path, { cursor, signal });
       all.push(...page.entries);
       if (!page.next_cursor) return all;
@@ -1108,8 +1154,8 @@ export class FilesClient {
   }
 
   /** Stat metadata for `path`. */
-  async stat(path: string): Promise<RemoteFileEntry> {
-    const r = await this.rpc({ op: "stat", path });
+  async stat(path: string, signal?: AbortSignal): Promise<RemoteFileEntry> {
+    const r = await this.rpc({ op: "stat", path }, signal);
     if (!r.entry) throw new Error("jinn: empty stat response");
     return r.entry;
   }
@@ -1118,23 +1164,39 @@ export class FilesClient {
   async readStream(path: string, opts: { offset?: number; length?: number; signal?: AbortSignal } = {}): Promise<Response> {
     const offset = opts.offset ?? 0;
     const length = opts.length ?? 0;
+    const signal = opts.signal;
     let stale: FilesPipeConn | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const c = await this.ensureConn(stale);
+      signal?.throwIfAborted();
+      const c: FilesPipeConn = await raceAbort(this.ensureConn(stale), signal);
       let ctrl!: ReadableStreamDefaultController<Uint8Array>;
       const stream = new ReadableStream<Uint8Array>({ start(controller) { ctrl = controller; } });
+      let reqID = 0;
+      const onStreamAbort = () => {
+        if (reqID) c.cancelPending(reqID);
+        try { ctrl.error(abortError(signal!)); } catch { /* ignore */ }
+      };
       try {
-        const { resp } = c.sendReq(
+        const sent = c.sendReq(
           { op: "read", path, offset, length },
           true,
           (chunk, eof) => {
             if (chunk.byteLength > 0) ctrl.enqueue(chunk.slice());
-            if (eof) ctrl.close();
+            if (eof) {
+              signal?.removeEventListener("abort", onStreamAbort);
+              ctrl.close();
+            }
           },
-          (err) => { try { ctrl.error(err); } catch { /* ignore */ } },
+          (err) => {
+            signal?.removeEventListener("abort", onStreamAbort);
+            try { ctrl.error(err); } catch { /* ignore */ }
+          },
         );
-        const r = await resp;
+        reqID = sent.id;
+        signal?.addEventListener("abort", onStreamAbort, { once: true });
+        const r = await raceAbort(sent.resp, signal, onStreamAbort);
         if (!r.ok) {
+          signal?.removeEventListener("abort", onStreamAbort);
           if (r.status === 416 && (offset > 0 || length > 0)) return new Response(new Uint8Array(), { status: 200 });
           throw fileRPCError(r);
         }
@@ -1143,7 +1205,8 @@ export class FilesClient {
           headers: r.content_type ? { "Content-Type": r.content_type } : undefined,
         });
       } catch (e) {
-        if (e instanceof JinnError || attempt > 0) throw e;
+        signal?.removeEventListener("abort", onStreamAbort);
+        if (signal?.aborted || e instanceof JinnError || attempt > 0) throw e;
         stale = c;
       }
     }
@@ -1159,43 +1222,50 @@ export class FilesClient {
   /** Write bytes or UTF-8 text to `path`. Set `overwrite: true` to replace an existing file atomically. */
   async write(path: string, data: Uint8Array | string, opts: { overwrite?: boolean; signal?: AbortSignal } = {}): Promise<void> {
     const body = typeof data === "string" ? enc.encode(data) : data;
+    const signal = opts.signal;
     let stale: FilesPipeConn | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const c = await this.ensureConn(stale);
+      signal?.throwIfAborted();
+      const c: FilesPipeConn = await raceAbort(this.ensureConn(stale), signal);
       try {
         const { id, resp } = c.sendReq({ op: "write", path, overwrite: !!opts.overwrite }, false);
         resp.catch(() => {}); // handled below if sendData throws or pipe drops mid-stream
         const chunkSize = 32 * 1024;
         if (body.byteLength === 0) {
-          await c.sendData(id, true, new Uint8Array(0));
+          await raceAbort(c.sendData(id, true, new Uint8Array(0)), signal, () => c.close());
         } else {
           for (let off = 0; off < body.byteLength; off += chunkSize) {
+            if (signal?.aborted) {
+              c.close();
+              signal.throwIfAborted();
+            }
             const end = Math.min(off + chunkSize, body.byteLength);
-            await c.sendData(id, end >= body.byteLength, body.subarray(off, end));
+            await raceAbort(c.sendData(id, end >= body.byteLength, body.subarray(off, end)), signal, () => c.close());
           }
         }
-        const r = await resp;
+        const r = await raceAbort(resp, signal, () => c.cancelPending(id));
         if (!r.ok) throw fileRPCError(r);
         return;
       } catch (e) {
-        if (e instanceof JinnError || attempt > 0) throw e;
+        if (signal?.aborted || e instanceof JinnError || attempt > 0) throw e;
         stale = c;
       }
     }
   }
 
   /** Download an E2E encrypted zip archive of the named files in `dir`. */
-  async archive(dir: string, files: string[]): Promise<Uint8Array> {
+  async archive(dir: string, files: string[], signal?: AbortSignal): Promise<Uint8Array> {
     let stale: FilesPipeConn | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const c = await this.ensureConn(stale);
+      signal?.throwIfAborted();
+      const c: FilesPipeConn = await raceAbort(this.ensureConn(stale), signal);
       const chunks: Uint8Array[] = [];
       let resolveDone!: () => void;
       let rejectDone!: (e: Error) => void;
       const done = new Promise<void>((res, rej) => { resolveDone = res; rejectDone = rej; });
       done.catch(() => {});
       try {
-        const { resp } = c.sendReq(
+        const { id, resp } = c.sendReq(
           { op: "archive", dir, files },
           true,
           (chunk, eof) => {
@@ -1204,12 +1274,12 @@ export class FilesClient {
           },
           (err) => rejectDone(err),
         );
-        const r = await resp;
+        const r = await raceAbort(resp, signal, () => c.cancelPending(id));
         if (!r.ok) throw fileRPCError(r);
-        await done;
+        await raceAbort(done, signal, () => c.cancelPending(id));
         return concatBytes(...chunks);
       } catch (e) {
-        if (e instanceof JinnError || attempt > 0) throw e;
+        if (signal?.aborted || e instanceof JinnError || attempt > 0) throw e;
         stale = c;
       }
     }
