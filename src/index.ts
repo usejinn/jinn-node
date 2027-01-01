@@ -58,6 +58,8 @@ export interface Definition {
   output_image?: boolean;
   /** Optional BYO host pool name; omit for Jinn-managed compute. */
   pool?: string;
+  /** Output image storage mode when output_image is true: managed or zero_knowledge. */
+  storage?: "managed" | "zero_knowledge";
   agent?: Agent;
   /** What the caller calls this published version. */
   external_reference?: string;
@@ -75,7 +77,7 @@ export interface Run {
   id: string; account: string; function?: string; version?: number; machine?: string;
   /** The disk the run booted. */
   image: string; size: Size; agent: boolean; provider?: string;
-  prompt?: string; input?: string; webhook?: string; external_reference?: string; pool?: string;
+  prompt?: string; input?: string; webhook?: string; external_reference?: string; pool?: string; storage?: "managed" | "zero_knowledge";
   state: "queued" | "running" | "succeeded" | "failed";
   created_at: string; created_by: string; started_at?: string; ready_at?: string; finishing_at?: string; ended_at?: string;
   failure?: Failure; detail?: string; message?: string;
@@ -100,6 +102,8 @@ export interface RunRequest {
   image?: string;
   /** Optional BYO host pool name overriding the function's pool. */
   pool?: string;
+  /** Output image storage mode override: managed or zero_knowledge. */
+  storage?: "managed" | "zero_knowledge";
   /** Added to the function's variables; a name the function has takes this value. */
   environment?: EnvVar[];
   input?: string; webhook?: string; external_reference?: string;
@@ -138,7 +142,7 @@ export interface SSHKey {
 }
 export interface SSHKeyRequest { name: string; public_key: string }
 export interface Machine {
-  id: string; account: string; slug: string; name?: string; pool?: string; size: Size; image: string;
+  id: string; account: string; slug: string; name?: string; pool?: string; storage?: "managed" | "zero_knowledge"; size: Size; image: string;
   image_deleted?: boolean; setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number; idle_minutes: number;
   state: "stopped" | "starting" | "running" | "stopping";
@@ -146,7 +150,7 @@ export interface Machine {
   created_at: string; created_by: string;
 }
 export interface MachineRequest {
-  name?: string; pool?: string; size?: Size; image?: string; idle_minutes?: number;
+  name?: string; pool?: string; storage?: "managed" | "zero_knowledge"; size?: Size; image?: string; idle_minutes?: number;
   setup?: string[]; environment?: EnvVar[]; webhook?: string;
   external_reference?: string; timeout_minutes?: number;
 }
@@ -156,17 +160,17 @@ export interface MachineUpdateRequest {
   external_reference?: string; timeout_minutes?: number;
 }
 export interface Pool {
-  account: string; name: string; arch: string; storage: "managed" | "zero_knowledge";
+  account: string; name: string; arch: string;
   fallback?: "" | "managed"; online_hosts: number; total_hosts: number;
   memory_mib: number; free_memory_mib: number; vcpus: number;
   created_at: string; created_by: string;
 }
 export interface PoolDetail extends Pool { hosts: Host[] }
-export interface PoolRequest { name: string; arch?: string; storage?: "managed" | "zero_knowledge"; fallback?: "" | "managed" }
+export interface PoolRequest { name: string; arch?: string; fallback?: "" | "managed" }
 export interface PoolUpdateRequest { fallback?: "" | "managed" }
 export interface Host {
   id: string; account?: string; pool: string; name?: string; arch?: string;
-  memory_mib?: number; free_memory_mib?: number; vcpus?: number;
+  memory_mib?: number; free_memory_mib?: number; vcpus?: number; has_zk_storage?: boolean;
   draining?: boolean; admin_draining?: boolean; online?: boolean;
   last_seen_at?: string; created_at: string; revoked_at?: string;
 }
