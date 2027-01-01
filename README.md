@@ -25,7 +25,7 @@ const jinn = new Jinn({ key: process.env.JINN_KEY! });
 ## BYO pools and hosts
 
 ```ts
-const pool = await jinn.createPool({ name: "home", storage: "zero_knowledge" });
+const pool = await jinn.createPool({ name: "home" });
 const created = await jinn.createHost({ pool: pool.name, name: "my-box" });
 console.log(created.host.id, created.token); // token shown once
 ```
@@ -36,6 +36,7 @@ console.log(created.host.id, created.token); // token shown once
 let machine = await jinn.createMachine({
   name: "dev",
   pool: "home",
+  storage: "zero_knowledge",
   size: "m",
   idle_minutes: 10,
   environment: [{ name: "MODE", value: "dev" }, { name: "API_TOKEN", secret: token }],
@@ -93,13 +94,13 @@ export async function POST(request: Request) {
 
 | Call | What it does |
 |---|---|
-| `pools()`, `createPool(req)`, `pool(name)`, `updatePool(name, req)`, `deletePool(name)` | Manage BYO pools (`managed` or `zero_knowledge`, spillover) |
+| `pools()`, `createPool(req)`, `pool(name)`, `updatePool(name, req)`, `deletePool(name)` | Manage BYO host pools and cloud spillover |
 | `hosts(pool?)`, `createHost(req)`, `drainHost(id)`, `undrainHost(id)`, `deleteHost(id)` | Register, drain, undrain, and revoke BYO Linux hosts |
-| `machines()`, `createMachine(req?)`, `machine(id)`, `updateMachine(id, req)`, `deleteMachine(id)` | Manage persistent SSH machines |
+| `machines()`, `createMachine(req?)`, `machine(id)`, `updateMachine(id, req)`, `deleteMachine(id)` | Manage persistent SSH machines (`managed` or `zero_knowledge` storage) |
 | `startMachine(id, req?)`, `stopMachine(id)`, `waitMachine(id, states?)`, `snapshotMachine(id)`, `heartbeatMachine(id, req?)` | Control machine lifecycle, snapshots, and named activity leases |
 | `sshKeys()`, `addSSHKey(req)`, `deleteSSHKey(id)` | Manage authorized account SSH public keys |
 | `functions()`, `function(id)`, `createFunction(name, def)`, `publish(id, def)`, `deleteFunction(id)` | Read, publish versioned definitions, and delete functions |
-| `startRun(fn, req)`, `run(id)`, `runs(q?)`, `wait(id)`, `waitReady(id)`, `log(id)`, `logSince(id, read)` | Start runs (with optional `idempotency_key` and `pool`), wait, and stream logs |
+| `startRun(fn, req)`, `run(id)`, `runs(q?)`, `wait(id)`, `waitReady(id)`, `log(id)`, `logSince(id, read)` | Start runs (with optional `idempotency_key`, `pool`, and `storage`), wait, and stream logs |
 | `sendCommand`, `command`, `waitCommand`, `commands`, `commandOutput`, `cancelCommand`, `exec`, `put`, `get`, `finish` | Execute and stream commands inside any active VM |
 | `generateE2EKeyPair`, `E2EBox`, `openTerminal`, `openMachineTerminal`, `openTunnel`, `openMachineTunnel` | End-to-end encrypted terminals and multiplexed loopback TCP tunnels over `wss://ssh.usejinn.com/pipe` |
 | `runFiles`, `machineFiles`, `openFiles`, `openMachineFiles` | End-to-end encrypted `FilesClient` (`list`, `listAll`, `stat`, `read`, `readStream`, `write`, `archive`, `close`) |
